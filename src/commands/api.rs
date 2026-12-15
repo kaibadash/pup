@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::Result;
 use serde_json::Value;
 
 use crate::config::Config;
@@ -255,7 +255,14 @@ pub async fn run(
 
     if !status.is_success() {
         let text = String::from_utf8_lossy(&body_bytes);
-        bail!("HTTP {} {}: {}", status.as_u16(), url, text);
+        return Err(crate::raw_client::http_error(
+            status.as_u16(),
+            method_upper.as_str(),
+            url.as_str(),
+            text,
+            &resp_headers,
+        )
+        .into());
     }
 
     if !silent && !body_bytes.is_empty() {
@@ -399,6 +406,40 @@ mod tests {
         assert!(result.is_ok(), "request failed: {:?}", result.err());
         mock.assert_async().await;
         cleanup_env();
+    }
+
+    #[tokio::test]
+    async fn test_permission_denied_returns_typed_http_error() {
+        let _lock = lock_env().await;
+        let mut server = mockito::Server::new_async().await;
+        let cfg = test_config(&server.url());
+        server
+            .mock("GET", "/api/v2/thing")
+            .with_status(403)
+            .with_body(r#"{"errors":["Forbidden","Failed permission authorization checks"]}"#)
+            .create_async()
+            .await;
+
+        let err = super::run(
+            &cfg,
+            "/api/v2/thing",
+            "GET",
+            &[],
+            &[],
+            &[],
+            None,
+            false,
+            true,
+            false,
+        )
+        .await
+        .expect_err("403 should fail");
+
+        let http_err = err
+            .downcast_ref::<crate::raw_client::HttpError>()
+            .expect("expected HttpError");
+        assert_eq!(http_err.status, 403);
+        assert!(crate::rate_limit::is_permission_denied(&err));
     }
 
     #[tokio::test]

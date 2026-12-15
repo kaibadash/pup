@@ -545,8 +545,9 @@ pub async fn raw_post_jsonapi(
         .await?;
     if !resp.status().is_success() {
         let status = resp.status();
+        let headers = resp.headers().clone();
         let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("POST {url} failed (HTTP {status}): {body}");
+        return Err(http_error(status.as_u16(), "POST", url, body, &headers).into());
     }
     parse_response_json(resp).await
 }
@@ -572,8 +573,9 @@ pub async fn raw_put(
     }
     if !resp.status().is_success() {
         let status = resp.status();
+        let headers = resp.headers().clone();
         let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("PUT {url} failed (HTTP {status}): {body}");
+        return Err(http_error(status.as_u16(), "PUT", url, body, &headers).into());
     }
     parse_response_json(resp).await
 }
@@ -1116,6 +1118,31 @@ mod tests {
             .expect("raw_get should succeed");
         assert!(crate::rate_limit::take_last_captured().is_none());
         cleanup_env();
+    }
+
+    #[tokio::test]
+    async fn test_raw_put_permission_denied_is_typed_http_error() {
+        let _lock = lock_env().await;
+        let mut server = mockito::Server::new_async().await;
+        std::env::set_var("PUP_MOCK_SERVER", server.url());
+
+        let cfg = test_cfg();
+        server
+            .mock("PUT", "/api/v2/thing")
+            .with_status(403)
+            .with_body(r#"{"errors":["Forbidden","Failed permission authorization checks"]}"#)
+            .create_async()
+            .await;
+
+        let err = super::raw_put(&cfg, "/api/v2/thing", serde_json::json!({}))
+            .await
+            .expect_err("403 should fail");
+        let http_err = err
+            .downcast_ref::<super::HttpError>()
+            .expect("expected HttpError");
+        assert_eq!(http_err.status, 403);
+        assert!(crate::rate_limit::is_permission_denied(&err));
+        std::env::remove_var("PUP_MOCK_SERVER");
     }
 
     #[tokio::test]
